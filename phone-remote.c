@@ -14,9 +14,11 @@
  *   Needs on the laptop: musicctl in PATH (or set musicctl=/full/path in the config).
  *   Needs on the phone:  ssh (openssh); sshpass only if you keep a password in the config.
  *
- *   Controls:  tap anything, or  space play/pause · n next · b prev · <- -> seek · up/down volume
- *              m mute · s shuffle · r repeat · x stop · o choose player · f refresh · ? help · q quit
- *   Tapping needs mouse mode:  tmux set -g mouse on   (done automatically when run inside tmux)
+ *   Opens on a menu (clock + laptop info). From there:
+ *     Music   the remote: tap anything, or  space play/pause · n next · b prev · <- -> seek · up/down volume
+ *             m mute · s shuffle · r repeat · x stop · o choose player · f refresh · ? help · Esc menu · q quit
+ *     Shell   a full terminal on the laptop (ssh -t): vim, htop, yay, ping ... all work. `exit` returns here.
+ *   Menu keys: up/down choose · enter open · m music · s shell · q quit
  *
  *   SSH side: host=auto scans the Wi-Fi /24 for the laptop; a fixed port and a tailnet IP/MagicDNS
  *   name work too (see the notes in the reply that came with this file).
@@ -183,6 +185,8 @@ static void init_ctl_path(void) {
     snprintf(ctl_path, sizeof ctl_path, "%s/pr-%%C", d);
 }
 
+static int ssh_force_tty = 0; /* 1 => ssh -t (used for the full terminal) */
+
 typedef struct {
     char *argv[MAX_ARGS];
     char port[16], target[256], opt_ctl[640], opt_to[48];
@@ -197,6 +201,7 @@ static void build_ssh_argv(SshArgs *a, const char *host, const char *remote_cmd,
 
     if (cfg.password[0]) { a->argv[n++] = "sshpass"; a->argv[n++] = "-e"; }
     a->argv[n++] = "ssh";
+    if (ssh_force_tty) a->argv[n++] = "-t";
     a->argv[n++] = "-p"; a->argv[n++] = a->port;
     a->argv[n++] = "-o"; a->argv[n++] = "ControlMaster=auto";   /* reuse one connection: instant button presses */
     a->argv[n++] = "-o"; a->argv[n++] = a->opt_ctl;
@@ -463,7 +468,8 @@ static int ensure_connected(void) {
 
 enum { A_NONE, A_TOGGLE, A_NEXT, A_PREV, A_STOP, A_SEEK_REL, A_SEEK_TO, A_VOL_DELTA, A_VOL_SET,
        A_SHUFFLE, A_LOOP,
-       A_PICKER, A_PICK, A_CLOSE, A_HELP, A_QUIT, A_MUTE, A_VOL_BAR, A_SEEK_BAR, A_REFRESH };
+       A_PICKER, A_PICK, A_CLOSE, A_HELP, A_QUIT, A_MUTE, A_VOL_BAR, A_SEEK_BAR, A_REFRESH,
+       A_MENU_MUSIC, A_MENU_SHELL, A_BACK };
 
 typedef struct { char name[72]; char status[16]; } PInfo;
 
@@ -484,6 +490,9 @@ static volatile sig_atomic_t winch = 0;
 static int quit_flag = 0, demo = 0, conn = 2; /* conn: 0 offline, 1 online, 2 connecting */
 static int musicctl_missing = 0;
 static int pk_open = 0, pk_sel = 0, help_open = 0;
+enum { SC_MENU = 0, SC_MUSIC = 1 };
+static int screen = SC_MENU; /* which screen is showing */
+static int menu_sel = 0;     /* 0 music, 1 shell */
 static char pinned[72] = "";
 static long long marq_t0 = 0, next_poll = 0, next_reconnect = 0;
 static int backoff = 1000, poll_count = 0;
@@ -758,6 +767,94 @@ static void handle_action_output(const char *out, int rc) {
     else show_toast(2, "%s", msg[0] ? msg : "command failed");
 }
 
+/* ---------------------- laptop info for the menu ---------------------- */
+
+#define MENU_POLL_MS 5000
+
+static struct {
+    int have;
+    char host[64], os[96], kernel[64], cpu[96], load[40], bat_st[24];
+    double up;
+    long mem_t, mem_a, disk_u, disk_t; /* KiB */
+    int bat;                           /* percent, -1 = no battery */
+} PCI = { .bat = -1 };
+static long long next_menu = 0;
+
+static void shq(char *out, size_t n, const char *in) {
+    size_t o = 0;
+#define PUTQ(ch) do { if (o + 1 < n) out[o++] = (ch); } while (0)
+    PUTQ('\'');
+    for (; *in; in++) {
+        if (*in == '\'') { PUTQ('\''); PUTQ('\\'); PUTQ('\''); PUTQ('\''); }
+        else PUTQ(*in);
+    }
+    PUTQ('\'');
+#undef PUTQ
+    out[o] = 0;
+}
+
+/* one round trip: facts about the laptop, then what is playing */
+static const char MENU_SCRIPT[] =
+    "printf 'host=%s\\n' \"$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null)\"\n"
+    "if [ -r /etc/os-release ]; then . /etc/os-release; printf 'os=%s\\n' \"$PRETTY_NAME\"; fi\n"
+    "printf 'kernel=%s\\n' \"$(uname -r)\"\n"
+    "printf 'cpu=%s\\n' \"$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | sed 's/^[^:]*: *//')\"\n"
+    "printf 'up=%s\\n' \"$(cut -d' ' -f1 /proc/uptime 2>/dev/null)\"\n"
+    "printf 'load=%s\\n' \"$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)\"\n"
+    "awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} END{printf \"mem=%d %d\\n\", t, a}' /proc/meminfo 2>/dev/null\n"
+    "df -Pk / 2>/dev/null | awk 'NR==2{printf \"disk=%d %d\\n\", $3, $2}'\n"
+    "for b in /sys/class/power_supply/BAT*; do if [ -r \"$b/capacity\" ]; then "
+    "printf 'bat=%s %s\\n' \"$(cat \"$b/capacity\")\" \"$(cat \"$b/status\" 2>/dev/null)\"; break; fi; done\n";
+
+static void build_menu_cmd(char *o, size_t n) {
+    char m[160], full[3000], q[12000];
+    mbase(m, sizeof m);
+    snprintf(full, sizeof full, "%s%s now 2>/dev/null\n", MENU_SCRIPT, m);
+    shq(q, sizeof q, full);
+    snprintf(o, n, "sh -c %s", q);
+}
+
+static void handle_menu_output(const char *out) {
+    int saw_json = 0;
+    PCI.bat = -1;
+    const char *p = out;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t L = nl ? (size_t)(nl - p) : strlen(p);
+        if (L > 0 && L < 4096) {
+            char line[4096];
+            memcpy(line, p, L);
+            line[L] = 0;
+            if (line[0] == '{') { saw_json = 1; apply_now(line); }
+            else {
+                char *eq = strchr(line, '=');
+                if (eq) {
+                    *eq = 0;
+                    const char *k = line, *v = eq + 1;
+                    long a, b;
+                    if (!strcmp(k, "host")) snprintf(PCI.host, sizeof PCI.host, "%s", v);
+                    else if (!strcmp(k, "os")) snprintf(PCI.os, sizeof PCI.os, "%s", v);
+                    else if (!strcmp(k, "kernel")) snprintf(PCI.kernel, sizeof PCI.kernel, "%s", v);
+                    else if (!strcmp(k, "cpu")) snprintf(PCI.cpu, sizeof PCI.cpu, "%s", v);
+                    else if (!strcmp(k, "load")) snprintf(PCI.load, sizeof PCI.load, "%s", v);
+                    else if (!strcmp(k, "up")) PCI.up = atof(v);
+                    else if (!strcmp(k, "mem") && sscanf(v, "%ld %ld", &a, &b) == 2) { PCI.mem_t = a; PCI.mem_a = b; }
+                    else if (!strcmp(k, "disk") && sscanf(v, "%ld %ld", &a, &b) == 2) { PCI.disk_u = a; PCI.disk_t = b; }
+                    else if (!strcmp(k, "bat")) {
+                        PCI.bat = atoi(v);
+                        const char *sp = strchr(v, ' ');
+                        snprintf(PCI.bat_st, sizeof PCI.bat_st, "%s", sp ? sp + 1 : "");
+                    }
+                }
+            }
+        }
+        p = nl ? nl + 1 : p + L;
+    }
+    if (PCI.host[0] || PCI.kernel[0]) PCI.have = 1;
+    musicctl_missing = !saw_json;
+    if (!saw_json) S.have_now = 0;
+}
+
 /* --------------------------- demo mode -------------------------- */
 
 static const struct { const char *title, *artist, *album; int len; } DEMO_TRACKS[] = {
@@ -795,6 +892,17 @@ static void demo_init(void) {
     snprintf(S.pl[1].status, sizeof S.pl[1].status, "Paused");
     snprintf(S.selected, sizeof S.selected, "spotify");
     S.pl_known = 1;
+    snprintf(PCI.host, sizeof PCI.host, "ayni");
+    snprintf(PCI.os, sizeof PCI.os, "Arch Linux");
+    snprintf(PCI.kernel, sizeof PCI.kernel, "6.12.1-arch1-1");
+    snprintf(PCI.cpu, sizeof PCI.cpu, "AMD Ryzen 7 7840U w/ Radeon 780M Graphics");
+    snprintf(PCI.load, sizeof PCI.load, "0.42 0.51 0.47");
+    snprintf(PCI.bat_st, sizeof PCI.bat_st, "Charging");
+    PCI.up = 11580;
+    PCI.mem_t = 16384000; PCI.mem_a = 6200000;
+    PCI.disk_u = 102760448; PCI.disk_t = 245366784;
+    PCI.bat = 82;
+    PCI.have = 1;
     show_toast(0, "demo mode - nothing is sent anywhere");
 }
 
@@ -969,7 +1077,8 @@ static void job_service(void) {
     }
     conn = 1;
     backoff = 1000;
-    if (job.is_poll) handle_poll_output(job.buf, rc);
+    if (job.is_poll == 2) handle_menu_output(job.buf);
+    else if (job.is_poll) handle_poll_output(job.buf, rc);
     else {
         handle_action_output(job.buf, rc);
         next_poll = now_ms() + 100; /* show the result of the action quickly */
@@ -1017,6 +1126,15 @@ static void schedule(void) {
         char cmd[320];
         if (req_cmd(&r, cmd, sizeof cmd) < 0) return;
         if (start_job(cmd, 0, &r) < 0) conn_lost("could not start ssh");
+        return;
+    }
+    if (screen == SC_MENU) {
+        if (t >= next_menu) {
+            static char cmd[12600];
+            build_menu_cmd(cmd, sizeof cmd);
+            if (start_job(cmd, 2, NULL) < 0) conn_lost("could not start ssh");
+            next_menu = t + MENU_POLL_MS;
+        }
         return;
     }
     if (t >= next_poll) {
@@ -1319,6 +1437,7 @@ static void draw_help(int W, int H) {
         "x             stop",
         "o             choose player",
         "f             refresh now",
+        "Esc           back to the menu",
         "q             quit",
         "",
         "tap any button · tap the volume bar",
@@ -1332,6 +1451,270 @@ static void draw_help(int W, int H) {
     int r0 = (H - bh) / 2, c0 = (W - bw) / 2;
     box(r0, c0, bh, bw, "keys");
     for (int i = 0; i < n && 2 + i < bh - 1; i++) cv_text(r0 + 2 + i, c0 + 3, L[i], C_FG, 235, 0, bw - 6);
+}
+
+/* ============================ menu screen ============================ */
+
+static void restore_tty(void);
+static void enter_raw(void);
+
+static const char *DIG[10][5] = {
+    { "###", "# #", "# #", "# #", "###" }, { " # ", "## ", " # ", " # ", "###" },
+    { "###", "  #", "###", "#  ", "###" }, { "###", "  #", "###", "  #", "###" },
+    { "# #", "# #", "###", "  #", "  #" }, { "###", "#  ", "###", "  #", "###" },
+    { "###", "#  ", "###", "# #", "###" }, { "###", "  #", "  #", "  #", "  #" },
+    { "###", "# #", "###", "# #", "###" }, { "###", "# #", "###", "  #", "###" },
+};
+
+static void draw_big_clock(int r, int W, int hh, int mm, int colon) {
+    static const int rowcol[5] = { 99, 105, 141, 177, 183 };
+    int digs[4] = { hh / 10, hh % 10, mm / 10, mm % 10 };
+    int c0 = (W - 17) / 2;
+    int xs[4] = { c0, c0 + 4, c0 + 10, c0 + 14 };
+    for (int d = 0; d < 4; d++)
+        for (int row = 0; row < 5; row++)
+            for (int k = 0; k < 3; k++)
+                if (DIG[digs[d]][row][k] == '#') cv_put(r + row, xs[d] + k, 0x2588, rowcol[row], -1, 0);
+    if (colon) {
+        cv_put(r + 1, c0 + 8, 0x2588, 141, -1, 0);
+        cv_put(r + 3, c0 + 8, 0x2588, 177, -1, 0);
+    }
+}
+
+static void draw_conn(int W, int m, int maxw, long long t) {
+    static const char *spin[] = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+    char hb[240];
+    int dotc;
+    if (conn == 1) { snprintf(hb, sizeof hb, "● %s@%s", cfg.user, active_host); dotc = C_OK; }
+    else if (conn == 2) { snprintf(hb, sizeof hb, "%s connecting", spin[(t / 80) % 10]); dotc = C_WARN; }
+    else { snprintf(hb, sizeof hb, "● offline"); dotc = C_ERR; }
+    int hw = text_width(hb);
+    if (hw > maxw) hw = maxw;
+    if (hw > 0) {
+        int hc = W - m - hw;
+        cv_text(0, hc, hb, 246, -1, 0, hw);
+        if (hc >= 0 && hc < W) cv[0][hc].fg = (int16_t)dotc;
+    }
+}
+
+static void fmt_up(char *o, size_t n, double s) {
+    long t = (long)s, d = t / 86400, h = (t % 86400) / 3600, mi = (t % 3600) / 60;
+    if (d) snprintf(o, n, "%ldd %ldh %ldm", d, h, mi);
+    else if (h) snprintf(o, n, "%ldh %ldm", h, mi);
+    else snprintf(o, n, "%ldm", mi);
+}
+
+static void draw_bar(int r, int c, int w, double fr, int bg, int col) {
+    if (fr < 0) fr = 0;
+    if (fr > 1) fr = 1;
+    int filled = (int)(fr * w + 0.5);
+    for (int i = 0; i < w; i++)
+        cv_put(r, c + i, i < filled ? 0x2501 : 0x2500, i < filled ? col : C_FAINT, bg, 0);
+}
+
+static void menu_button(int r, int c, int h, int w, int sel, int act, const char *icon, const char *title,
+                        const char *sub, int sub_fg, int enabled) {
+    int bg = sel ? C_BTN_HI : C_BTN;
+    cv_fill(r, c, h, w, bg);
+    for (int i = 0; i < h; i++) cv_put(r + i, c, 0x258C, sel ? C_ACCENT : C_FAINT, bg, 0);
+    int y = r + (h - 2) / 2;
+    cv_text(y, c + 3, icon, enabled ? C_ACCENT : C_DIM, bg, AT_BOLD, 3);
+    cv_text(y, c + 7, title, enabled ? C_BRIGHT : C_DIM, bg, AT_BOLD, w - 11);
+    cv_text(y + 1, c + 7, sub, sub_fg, bg, 0, w - 9);
+    cv_put(y, c + w - 3, 0x203A, sel ? C_ACCENT : C_FAINT, bg, AT_BOLD);
+    add_hit(r, c, h, w, act, 0);
+}
+
+static void draw_menu(int W, int H, long long t) {
+    if (W < 30 || H < 12) {
+        cv_center(H / 2, 0, W, "terminal too small", C_WARN, -1, AT_BOLD);
+        cv_center(H / 2 + 1, 0, W, "needs at least 30x12", C_DIM, -1, 0);
+        return;
+    }
+    int m = W >= 56 ? 2 : 1, cw = W - 2 * m;
+    cv_text(0, m, "♫ phone-remote", C_ACCENT, -1, AT_BOLD, cw);
+    draw_conn(W, m, cw - 16, t);
+    for (int c = m; c < W - m; c++) cv_put(1, c, 0x2500, 238, -1, 0);
+
+    int bh = H >= 34 ? 5 : H >= 28 ? 4 : 3;
+    int r_b2 = H - 3 - bh, r_b1 = r_b2 - 1 - bh;
+    int top = 2, avail = r_b1 - 1 - top;
+
+    /* card lines that exist, most important first: 0 os, 1 uptime/load, 2 mem, 3 disk, 4 battery, 5 cpu */
+    int prio[6], np = 0;
+    prio[np++] = 0; prio[np++] = 1; prio[np++] = 2; prio[np++] = 3;
+    if (PCI.bat >= 0) prio[np++] = 4;
+    if (PCI.cpu[0]) prio[np++] = 5;
+
+    /* pick the richest layout that fits: big clock + full card, then fewer lines, then a small clock */
+    int big = 0, nl = 0, found = 0;
+    for (int b = 1; b >= 0 && !found; b--) {
+        int top_n = PCI.have ? np : 1;
+        for (int k = top_n; k >= (PCI.have ? 2 : 1) && !found; k--) {
+            int need = (b ? 7 : 2) + (k + 2) + 1;
+            if (need <= avail) { big = b; nl = k; found = 1; }
+        }
+    }
+    if (!found) { big = 0; nl = 0; }
+    int used = (big ? 7 : 2) + (nl ? nl + 3 : 0);
+    int pad = (avail - used) / 3;
+    if (pad > 3) pad = 3;
+    if (pad < 0) pad = 0;
+    int r = top + pad;
+
+    /* clock (phone time) */
+    time_t now = time(NULL);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    char dt[64];
+    strftime(dt, sizeof dt, "%A, %d %B", &tmv);
+    if (big) {
+        draw_big_clock(r, W, tmv.tm_hour, tmv.tm_min, tmv.tm_sec % 2 == 0);
+        cv_center(r + 5, 0, W, dt, C_DIM, -1, 0);
+        r += 7;
+    } else {
+        char hm[8];
+        strftime(hm, sizeof hm, "%H:%M", &tmv);
+        int tw = text_width(hm) + 5 + text_width(dt);
+        int x = (W - tw) / 2;
+        if (x < m) x = m;
+        x += cv_text(r, x, hm, C_BRIGHT, -1, AT_BOLD, W - x);
+        x += cv_text(r, x, "  ·  ", C_FAINT, -1, 0, W - x);
+        cv_text(r, x, dt, C_DIM, -1, 0, W - x - m);
+        r += 2;
+    }
+
+    /* laptop card */
+    if (nl) {
+        box(r, m, nl + 2, cw, PCI.have && PCI.host[0] ? PCI.host : "laptop");
+        int x0 = m + 2, iw = cw - 4, rr = r + 1;
+        if (!PCI.have) {
+            cv_text(rr, x0, conn == 1 ? "reading laptop info…" : "laptop unreachable - retrying…", C_DIM, 235, AT_ITAL, iw);
+        } else {
+            int shown[6] = { 0, 0, 0, 0, 0, 0 };
+            for (int i = 0; i < nl; i++) shown[prio[i]] = 1;
+            static const int order[6] = { 0, 1, 5, 2, 3, 4 };
+            for (int oi = 0; oi < 6; oi++) {
+                int id = order[oi];
+                if (!shown[id]) continue;
+                char tx[220];
+                if (id == 0) {
+                    snprintf(tx, sizeof tx, "%s%s%s", PCI.os[0] ? PCI.os : "Linux", PCI.kernel[0] ? "  ·  " : "", PCI.kernel);
+                    cv_text(rr, x0, tx, C_FG, 235, 0, iw);
+                } else if (id == 1) {
+                    char up[32];
+                    fmt_up(up, sizeof up, PCI.up);
+                    snprintf(tx, sizeof tx, "up %s  ·  load %s", up, PCI.load);
+                    cv_text(rr, x0, tx, C_FG, 235, 0, iw);
+                } else if (id == 5) {
+                    cv_text(rr, x0, "cpu  ", C_DIM, 235, 0, 5);
+                    cv_text(rr, x0 + 5, PCI.cpu, C_FG, 235, 0, iw - 5);
+                } else {
+                    const char *lab;
+                    double fr;
+                    char val[64];
+                    int col;
+                    if (id == 2) {
+                        double tot = PCI.mem_t > 0 ? (double)PCI.mem_t : 1.0, usedk = (double)(PCI.mem_t - PCI.mem_a);
+                        lab = "mem  ";
+                        fr = usedk / tot;
+                        snprintf(val, sizeof val, "%.1f / %.1f GiB", usedk / 1048576.0, PCI.mem_t / 1048576.0);
+                        col = fr > 0.85 ? C_ERR : fr > 0.65 ? C_WARN : C_ACCENT;
+                    } else if (id == 3) {
+                        double tot = PCI.disk_t > 0 ? (double)PCI.disk_t : 1.0;
+                        lab = "disk ";
+                        fr = (double)PCI.disk_u / tot;
+                        snprintf(val, sizeof val, "%.0f / %.0f GiB", PCI.disk_u / 1048576.0, PCI.disk_t / 1048576.0);
+                        col = fr > 0.90 ? C_ERR : fr > 0.75 ? C_WARN : C_ACCENT;
+                    } else {
+                        char st[24];
+                        size_t k;
+                        for (k = 0; PCI.bat_st[k] && k < sizeof st - 1; k++) st[k] = (char)tolower((unsigned char)PCI.bat_st[k]);
+                        st[k] = 0;
+                        lab = "bat  ";
+                        fr = PCI.bat / 100.0;
+                        snprintf(val, sizeof val, "%d%% %s", PCI.bat, st);
+                        col = (PCI.bat <= 20 && strcmp(PCI.bat_st, "Charging")) ? C_ERR : PCI.bat <= 40 ? C_WARN : C_OK;
+                    }
+                    cv_text(rr, x0, lab, C_DIM, 235, 0, 5);
+                    int tw2 = text_width(val), bw = iw - 5 - 1 - tw2;
+                    if (bw >= 4) {
+                        draw_bar(rr, x0 + 5, bw, fr, 235, col);
+                        cv_text(rr, x0 + 5 + bw + 1, val, C_FG, 235, 0, tw2);
+                    } else {
+                        cv_text(rr, x0 + 5, val, C_FG, 235, 0, iw - 5);
+                    }
+                }
+                rr++;
+            }
+        }
+    }
+
+    /* the two big choices */
+    char msub[260];
+    int mfg = C_DIM;
+    if (conn != 1) snprintf(msub, sizeof msub, "offline");
+    else if (S.have_now) {
+        const char *ic = !strcmp(S.status, "Playing") ? "►" : !strcmp(S.status, "Paused") ? "❚❚" : "■";
+        snprintf(msub, sizeof msub, "%s %s%s%s", ic, S.title[0] ? S.title : "Unknown title", S.artist[0] ? "  ·  " : "", S.artist);
+        mfg = C_ACCENT2;
+    } else if (musicctl_missing) snprintf(msub, sizeof msub, "musicctl not found on the laptop");
+    else snprintf(msub, sizeof msub, "nothing playing");
+    menu_button(r_b1, m, bh, cw, menu_sel == 0, A_MENU_MUSIC, "♫", "Music control", msub, mfg, 1);
+
+    char ssub[200];
+    if (conn == 1) snprintf(ssub, sizeof ssub, "full terminal on %s", PCI.host[0] ? PCI.host : active_host);
+    else snprintf(ssub, sizeof ssub, "offline");
+    menu_button(r_b2, m, bh, cw, menu_sel == 1, A_MENU_SHELL, "❯_", "Shell", ssub, C_DIM, conn == 1);
+
+    /* footer */
+    if (toast_until > t) {
+        static const char *ic[] = { "✓ ", "! ", "✗ " };
+        static const int col[] = { C_OK, C_WARN, C_ERR };
+        char tb[260];
+        snprintf(tb, sizeof tb, "%s%s", ic[toast_lvl], toast);
+        cv_text(H - 2, m, tb, col[toast_lvl], -1, 0, cw);
+    } else if (conn != 1) {
+        cv_text(H - 2, m, status_msg, C_WARN, -1, 0, cw);
+    }
+    cv_text(H - 1, m, cw >= 52 ? "↑↓ choose  ·  enter open  ·  m music  ·  s shell  ·  q quit" : "enter open  ·  q quit",
+            241, -1, 0, cw);
+}
+
+/* Shell = a real terminal on the laptop (ssh -t). `exit` there brings you back to the menu. */
+static void open_terminal(void) {
+    if (demo) { show_toast(1, "the terminal is not available in demo mode"); return; }
+    if (conn != 1) { show_toast(1, "not connected to the laptop"); return; }
+    SshArgs a;
+    ssh_force_tty = 1;
+    build_ssh_argv(&a, active_host, NULL, 4);
+    ssh_force_tty = 0;
+
+    restore_tty();
+    printf("\n\033[1;35m-- shell on %s@%s -- type exit to return to phone-remote --\033[0m\n", cfg.user, active_host);
+    fflush(stdout);
+    void (*old)(int) = signal(SIGINT, SIG_IGN);
+    pid_t pid = fork();
+    int st = 0;
+    if (pid == 0) {
+        signal(SIGINT, SIG_DFL);
+        if (cfg.password[0]) setenv("SSHPASS", cfg.password, 1);
+        execvp(a.argv[0], a.argv);
+        _exit(127);
+    }
+    if (pid > 0) waitpid(pid, &st, 0);
+    signal(SIGINT, old);
+    int rc = (pid > 0 && WIFEXITED(st)) ? WEXITSTATUS(st) : -1;
+    if (rc == 255 || rc == 127 || rc < 0) { /* it never got going: let the error be read */
+        printf("\n\033[2m[ssh exited with %d] press Enter to return\033[0m ", rc);
+        fflush(stdout);
+        char tmp[16];
+        if (!fgets(tmp, sizeof tmp, stdin)) tmp[0] = 0;
+    }
+    enter_raw();
+    winch = 1;
+    next_menu = 0;
+    if (rc == 255) conn_lost("link to the laptop lost - reconnecting");
 }
 
 static void draw(void) {
@@ -1348,6 +1731,11 @@ static void draw(void) {
     nhits = 0;
     long long t = now_ms();
 
+    if (screen == SC_MENU) {
+        draw_menu(W, H, t);
+        present(full);
+        return;
+    }
     if (W < 30 || H < 15) {
         cv_center(H / 2, 0, W, "terminal too small", C_WARN, -1, AT_BOLD);
         cv_center(H / 2 + 1, 0, W, "needs at least 30x15", C_DIM, -1, 0);
@@ -1374,7 +1762,8 @@ static void draw(void) {
     int playing = active && !strcmp(S.status, "Playing");
 
     /* ---- header ---- */
-    cv_text(0, m, "♫ phone-remote", C_ACCENT, -1, AT_BOLD, cw);
+    cv_text(0, m, "‹ menu", C_ACCENT, -1, AT_BOLD, cw);
+    add_hit(0, 0, 2, 12, A_BACK, 0);
     {
         static const char *spin[] = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
         char hb[240];
@@ -1584,6 +1973,9 @@ static void do_act(int act, int arg, int x) {
     case A_CLOSE: pk_open = help_open = 0; return;
     case A_QUIT: quit_flag = 1; return;
     case A_REFRESH: next_poll = 0; show_toast(0, "refreshing…"); return;
+    case A_MENU_MUSIC: screen = SC_MUSIC; next_poll = 0; marq_t0 = now_ms(); return;
+    case A_MENU_SHELL: open_terminal(); return;
+    case A_BACK: screen = SC_MENU; pk_open = help_open = 0; next_menu = 0; return;
     case A_PICK:
         if (arg == 0) { pinned[0] = 0; show_toast(0, "auto: following whichever player is playing"); }
         else if (arg - 1 < S.npl && valid_player(S.pl[arg - 1].name)) {
@@ -1624,7 +2016,21 @@ static void do_act(int act, int arg, int x) {
     submit(act, arg);
 }
 
+static void menu_key(int k) {
+    switch (k) {
+    case K_UP: case 'k': menu_sel = 0; break;
+    case K_DOWN: case 'j': menu_sel = 1; break;
+    case K_ENTER: case '\n': case ' ': do_act(menu_sel ? A_MENU_SHELL : A_MENU_MUSIC, 0, 0); break;
+    case 'm': case 'M': case '1': menu_sel = 0; do_act(A_MENU_MUSIC, 0, 0); break;
+    case 's': case 'S': case '2': menu_sel = 1; do_act(A_MENU_SHELL, 0, 0); break;
+    case 'f': case 'F': next_menu = 0; show_toast(0, "refreshing…"); break;
+    case 'q': case 'Q': do_act(A_QUIT, 0, 0); break;
+    default: break;
+    }
+}
+
 static void on_key(int k) {
+    if (screen == SC_MENU) { menu_key(k); return; }
     if (help_open) { help_open = 0; return; }
     if (pk_open) {
         int items = S.npl + 1;
@@ -1653,6 +2059,7 @@ static void on_key(int k) {
     case 'o': case 'O': case '\t': do_act(A_PICKER, 0, 0); break;
     case 'f': case 'F': do_act(A_REFRESH, 0, 0); break;
     case '?': case 'h': case 'H': do_act(A_HELP, 0, 0); break;
+    case K_ESC: do_act(A_BACK, 0, 0); break;
     case 'q': case 'Q': do_act(A_QUIT, 0, 0); break;
     default: break;
     }
@@ -1660,7 +2067,7 @@ static void on_key(int k) {
 
 static void on_mouse(int bt, int x, int y) {
     if (bt & 64) { /* wheel */
-        if (!pk_open && !help_open) do_act(A_VOL_DELTA, ((bt & 1) ? -1 : 1) * VOL_STEP, x);
+        if (screen == SC_MUSIC && !pk_open && !help_open) do_act(A_VOL_DELTA, ((bt & 1) ? -1 : 1) * VOL_STEP, x);
         return;
     }
     if ((bt & 3) != 0 || (bt & 32)) return; /* only a plain left press */
