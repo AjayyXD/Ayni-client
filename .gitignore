@@ -1,0 +1,6 @@
+build/*
+!build/.gitkeep
+*.o
+*.d
+# holds host, user and possibly a password
+phone-remote.conf
