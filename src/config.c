@@ -25,8 +25,6 @@
 
 /* 1 => only accept an already-pinned host key (used while scanning) */
 
-
-
 static void config_path(char *out, size_t n)
 {
     const char *h = getenv("HOME");
@@ -113,44 +111,21 @@ void ask(const char *label, char *out, size_t n, const char *def)
     snprintf(out, n, "%s", buf[0] ? buf : (def ? def : ""));
 }
 
-static void ask_password(char *out, size_t n)
-{
-    struct termios t, o;
-    printf("password (leave empty to use an SSH key): ");
-    fflush(stdout);
-    tcgetattr(0, &o);
-    t = o;
-    t.c_lflag &= ~ECHO;
-    tcsetattr(0, TCSANOW, &t);
-    char buf[256];
-    if (!fgets(buf, sizeof buf, stdin))
-        buf[0] = 0;
-    tcsetattr(0, TCSANOW, &o);
-    printf("\n");
-    trim(buf);
-    snprintf(out, n, "%s", buf);
-}
-
 void interactive_config(void)
 {
     char port[16], def_port[16];
     Config old = cfg;
     snprintf(def_port, sizeof def_port, "%d", old.port ? old.port : 22);
     printf("== phone-remote setup ==\n");
-    printf("Tip: give several IPs separated by commas (LAN first, then Tailscale/other);\n"
-           "     they are tried in order.\n\n");
-    printf("Type 'auto' as the host to find the laptop on the local network automatically\n"
-           "(e.g. \"auto\" or \"192.168.1.20,auto\").\n\n");
-    ask("laptop IP / hostname / auto", cfg.hosts, sizeof cfg.hosts, old.hosts[0] ? old.hosts : "auto");
-    ask("ssh port (fixed, same on the laptop's sshd)", port, sizeof port, def_port);
+    ask("PC Tailscale name or IP", cfg.hosts, sizeof cfg.hosts, old.hosts);
+    ask("PC ssh port", port, sizeof port, def_port);
     cfg.port = atoi(port) > 0 ? atoi(port) : 22;
-    ask("laptop username", cfg.user, sizeof cfg.user, old.user);
-    ask_password(cfg.password, sizeof cfg.password);
-    ask("identity file (optional, e.g. ~/.ssh/id_ed25519)", cfg.key, sizeof cfg.key, old.key);
-    ask("subnet to scan for host=auto, e.g. 192.168.1 (empty = detect)", cfg.subnet, sizeof cfg.subnet, old.subnet);
-    ask("musicctl on the laptop (name or full path)", cfg.musicctl, sizeof cfg.musicctl, old.musicctl[0] ? old.musicctl : "musicctl");
+    ask("PC username", cfg.user, sizeof cfg.user, old.user);
+    cfg.password[0] = 0; /* never stored: `setup` installs an SSH key */
+    if (!cfg.musicctl[0])
+        snprintf(cfg.musicctl, sizeof cfg.musicctl, "musicctl");
     if (save_config() == 0)
-        printf("\nSaved (chmod 600).\n");
+        printf("\nSaved. Run `phone-remote setup` once to install your SSH key.\n");
     else
         perror("save_config");
 }
